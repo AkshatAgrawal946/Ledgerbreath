@@ -1,0 +1,10 @@
+sarvamai==0.1.49
+google-genai==3.6.1
+pydantic==2.14.4
+sounddevice==0.5.6
+numpy==2.5.5
+pynput==1.8.2
+xlwings==0.37.12
+python-dotenv==1.2.4
+pyobjc-framework-Cocoa==13.1
+pyobjc-framework-ApplicationServices==13.1

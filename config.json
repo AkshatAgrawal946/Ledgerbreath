@@ -1,0 +1,18 @@
+{
+  "language_code": "hi-IN",
+  "stt_mode": "translit",
+  "columns": {
+    "item": "A",
+    "good": "B",
+    "expired": "C",
+    "flag": "D"
+  },
+  "keystroke_delay_ms": 15,
+  "silence_duration_ms": 1200,
+  "hotkey": "<ctrl>+<alt>+l",
+  "keyterms": [
+    "bread packets",
+    "rice bags",
+    "amul milk"
+  ]
+}
