@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import json
+import time
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any
 
 from google import genai
+from google.genai import errors as genai_errors
 from google.genai import types
 from pydantic import BaseModel, ValidationError
 
@@ -113,13 +115,21 @@ class GeminiResolver:
         keyterms: list[str] | None = None,
         timeout_ms: int = 10000,
     ) -> None:
+        self._api_key = api_key.strip()
         self.model = model
         self.keyterms = keyterms or []
         self.timeout_ms = timeout_ms
-        self.client = genai.Client(
-            api_key=api_key,
-            http_options=types.HttpOptions(timeout=timeout_ms),
-        )
+        self._client: genai.Client | None = None
+
+    def _get_client(self) -> genai.Client | None:
+        if not self._api_key:
+            return None
+        if self._client is None:
+            self._client = genai.Client(
+                api_key=self._api_key,
+                http_options=types.HttpOptions(timeout=self.timeout_ms),
+            )
+        return self._client
 
     def _build_prompt(
         self,
@@ -142,8 +152,8 @@ class GeminiResolver:
             return types.ThinkingConfig(thinking_budget=0)
         return types.ThinkingConfig(thinking_level="low")
 
-    def _call_once(self, prompt: str) -> UtteranceResult:
-        response = self.client.models.generate_content(
+    def _call_once(self, client: genai.Client, prompt: str) -> UtteranceResult:
+        response = client.models.generate_content(
             model=self.model,
             contents=prompt,
             config=types.GenerateContentConfig(
@@ -164,14 +174,24 @@ class GeminiResolver:
         transcript: str,
         recent_items: list[dict[str, Any]],
     ) -> ResolveOutcome:
-        """Resolve transcript with 8s timeout and one retry on failure."""
+        """Resolve transcript with configured timeout (default 10s) and one retry on transient failure."""
+        client = self._get_client()
+        if client is None:
+            return ResolveOutcome(result=None, error="GEMINI_API_KEY not set")
+
         prompt = self._build_prompt(transcript, recent_items)
         last_error: str | None = None
 
         for attempt in range(2):
             try:
-                parsed = self._call_once(prompt)
+                parsed = self._call_once(client, prompt)
                 return ResolveOutcome(result=parsed)
+            except genai_errors.ClientError as exc:
+                last_error = f"{type(exc).__name__}: {exc}"
+                if exc.code == 429 and attempt == 0:
+                    time.sleep(1.0 * (attempt + 1))
+                    continue
+                break
             except (ValidationError, Exception) as exc:
                 last_error = f"{type(exc).__name__}: {exc}"
                 if attempt == 0:
@@ -179,13 +199,13 @@ class GeminiResolver:
 
         return ResolveOutcome(result=None, error=last_error)
 
-    def _call_map_columns_once(self, top_rows: list[list[Any]]) -> ColumnMapping:
+    def _call_map_columns_once(self, client: genai.Client, top_rows: list[list[Any]]) -> ColumnMapping:
         payload = {"top_rows_1_based": [{"row": idx + 1, "values": row} for idx, row in enumerate(top_rows)]}
         prompt = (
             "Identify the header row (1-based) and 0-based column indices from these top rows:\n"
             f"{json.dumps(payload, ensure_ascii=False, default=str)}"
         )
-        response = self.client.models.generate_content(
+        response = client.models.generate_content(
             model=self.model,
             contents=prompt,
             config=types.GenerateContentConfig(
@@ -201,12 +221,22 @@ class GeminiResolver:
         return ColumnMapping.model_validate_json(response.text or "")
 
     def map_columns(self, top_rows: list[list[Any]]) -> ColumnMappingOutcome:
-        """Map spreadsheet headers to inventory fields with 10s timeout and 1 retry."""
+        """Map spreadsheet headers to inventory fields with configured timeout (default 10s) and 1 retry."""
+        client = self._get_client()
+        if client is None:
+            return ColumnMappingOutcome(mapping=None, error="GEMINI_API_KEY not set")
+
         last_error: str | None = None
         for attempt in range(2):
             try:
-                mapping = self._call_map_columns_once(top_rows)
+                mapping = self._call_map_columns_once(client, top_rows)
                 return ColumnMappingOutcome(mapping=mapping)
+            except genai_errors.ClientError as exc:
+                last_error = f"{type(exc).__name__}: {exc}"
+                if exc.code == 429 and attempt == 0:
+                    time.sleep(1.0 * (attempt + 1))
+                    continue
+                break
             except (ValidationError, Exception) as exc:
                 last_error = f"{type(exc).__name__}: {exc}"
                 if attempt == 0:

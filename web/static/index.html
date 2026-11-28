@@ -1,0 +1,58 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>LedgerBreath — Hands-Free Inventory Console</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="dot" id="toneDot"></span>
+      <h1>LedgerBreath</h1>
+    </div>
+    <div class="badges">
+      <span class="badge" id="resolverBadge">Resolver: ...</span>
+      <span class="badge" id="modeBadge">Bridge: ...</span>
+      <span class="badge" id="wsBadge">WS: connecting</span>
+    </div>
+  </header>
+
+  <section id="banners" class="banners"></section>
+
+  <main class="layout">
+    <section class="panel sheet-panel">
+      <div class="panel-header">
+        <h2>Live Sheet</h2>
+        <div class="actions">
+          <button id="messyBtn" class="btn secondary">Load messy sheet</button>
+          <button id="resetBtn" class="btn secondary">Reset sheet</button>
+        </div>
+      </div>
+      <div class="table-wrap">
+        <table id="sheetTable">
+          <tbody id="sheetBody"></tbody>
+        </table>
+      </div>
+      <div id="mappingInfo" class="muted"></div>
+    </section>
+
+    <section class="panel controls-panel">
+      <h2>Voice / Transcript Input</h2>
+      <div class="input-row">
+        <input id="transcriptInput" type="text" placeholder="e.g. bread packets 15, 3 expired" autocomplete="off" />
+        <button id="sendBtn" class="btn primary">Send</button>
+        <button id="micBtn" class="btn mic">Start Mic</button>
+      </div>
+      <div id="liveTranscript" class="live-box muted">Ready for transcript or voice input.</div>
+      <div id="statusBox" class="status-box muted"></div>
+
+      <h3>Session Log (Last 50)</h3>
+      <div id="logList" class="log-list"></div>
+    </section>
+  </main>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

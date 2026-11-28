@@ -1,4 +1,4 @@
-"""Stage 1: Audio capture (sounddevice) and Sarvam real-time STT streaming."""
+"""Stage 1: Sarvam real-time STT streaming (portable SarvamStream + Mac sounddevice wrapper)."""
 
 from __future__ import annotations
 
@@ -8,12 +8,14 @@ import json
 import queue
 import threading
 import time
-from typing import Callable
+from typing import TYPE_CHECKING, Any, Callable
 
-import numpy as np
-import sounddevice as sd
 from sarvamai import AsyncSarvamAI, RealtimeAudioInput, RealtimeEnd, RealtimePing
 from websockets.exceptions import ConnectionClosed
+
+if TYPE_CHECKING:
+    import numpy as np
+    import sounddevice as sd
 
 TARGET_SAMPLE_RATE = 16000
 BLOCK_DURATION_MS = 100
@@ -27,8 +29,10 @@ class _ReconnectableError(Exception):
     """Raised when the Sarvam WebSocket should reconnect with backoff."""
 
 
-def resample_int16(pcm: np.ndarray, src_rate: int, dst_rate: int = TARGET_SAMPLE_RATE) -> np.ndarray:
+def resample_int16(pcm: "np.ndarray", src_rate: int, dst_rate: int = TARGET_SAMPLE_RATE) -> "np.ndarray":
     """Resample mono int16 PCM from src_rate to dst_rate using linear interpolation."""
+    import numpy as np
+
     if src_rate == dst_rate or len(pcm) == 0:
         return pcm
     ratio = dst_rate / float(src_rate)
@@ -47,8 +51,8 @@ def format_keyterms(keyterms: list[str]) -> str | None:
     return json.dumps(cleaned, ensure_ascii=False)
 
 
-class SarvamSTTClient:
-    """Streams microphone audio to Sarvam saaras:v4 on a single background asyncio thread."""
+class SarvamStream:
+    """Portable asyncio WebSocket client for Sarvam saaras:v4 real-time STT."""
 
     def __init__(
         self,
@@ -62,7 +66,7 @@ class SarvamSTTClient:
         on_status: Callable[[str], None] | None = None,
         on_error: Callable[[str, bool], None] | None = None,
     ) -> None:
-        self.api_key = api_key
+        self.api_key = api_key.strip()
         self.language_code = language_code
         self.mode = mode
         self.silence_duration_ms = silence_duration_ms
@@ -76,12 +80,6 @@ class SarvamSTTClient:
         self._audio_queue: queue.Queue[bytes] = queue.Queue(maxsize=100)
         self._stop_event = threading.Event()
         self._paused_event = threading.Event()
-        self._mute_lock = threading.Lock()
-        self._mute_until_ts = 0.0
-
-        self._stream: sd.InputStream | None = None
-        self._capture_rate: int = TARGET_SAMPLE_RATE
-        self._thread: threading.Thread | None = None
 
     @property
     def is_paused(self) -> bool:
@@ -90,124 +88,62 @@ class SarvamSTTClient:
     def set_paused(self, paused: bool) -> None:
         if paused:
             self._paused_event.set()
-            self._drain_audio_queue()
+            self.drain_audio_queue()
             self.on_status("Paused (keepalive ping every 20s)")
         else:
-            self._drain_audio_queue()
+            self.drain_audio_queue()
             self._paused_event.clear()
             self.on_status("Listening")
 
-    def toggle_paused(self) -> bool:
-        new_state = not self.is_paused
-        self.set_paused(new_state)
-        return new_state
-
-    def mute_for(self, duration_seconds: float) -> None:
-        """Replace mic frames with silence for duration_seconds (feedback-loop guard)."""
-        deadline = time.monotonic() + max(0.0, duration_seconds)
-        with self._mute_lock:
-            if deadline > self._mute_until_ts:
-                self._mute_until_ts = deadline
-
-    def _is_muted(self) -> bool:
-        with self._mute_lock:
-            return time.monotonic() < self._mute_until_ts
-
-    def _drain_audio_queue(self) -> None:
+    def drain_audio_queue(self) -> None:
         while True:
             try:
                 self._audio_queue.get_nowait()
             except queue.Empty:
                 break
 
-    def _open_mic_stream(self) -> sd.InputStream:
-        def _callback(indata: np.ndarray, _frames: int, _time_info: object, status: sd.CallbackFlags) -> None:
-            if status:
-                self.on_status(f"Audio warning: {status}")
-            if self._stop_event.is_set() or self._paused_event.is_set():
-                return
-            mono = indata[:, 0] if indata.ndim > 1 else indata
-            if self._capture_rate != TARGET_SAMPLE_RATE:
-                mono = resample_int16(mono, self._capture_rate, TARGET_SAMPLE_RATE)
-            if self._is_muted():
-                pcm_bytes = b"\x00" * (len(mono) * 2)
-            else:
-                pcm_bytes = mono.astype(np.int16, copy=False).tobytes()
+    def push_audio(self, pcm_bytes: bytes) -> None:
+        """Enqueue 16 kHz mono int16 PCM audio bytes (thread-safe)."""
+        if self._stop_event.is_set() or self._paused_event.is_set() or not pcm_bytes:
+            return
+        try:
+            self._audio_queue.put_nowait(pcm_bytes)
+        except queue.Full:
+            try:
+                self._audio_queue.get_nowait()
+            except queue.Empty:
+                pass
             try:
                 self._audio_queue.put_nowait(pcm_bytes)
             except queue.Full:
-                try:
-                    self._audio_queue.get_nowait()
-                except queue.Empty:
-                    pass
-                try:
-                    self._audio_queue.put_nowait(pcm_bytes)
-                except queue.Full:
-                    pass
+                pass
 
-        try:
-            stream = sd.InputStream(
-                samplerate=TARGET_SAMPLE_RATE,
-                channels=1,
-                dtype="int16",
-                blocksize=TARGET_BLOCK_SAMPLES,
-                callback=_callback,
-            )
-            self._capture_rate = TARGET_SAMPLE_RATE
-            return stream
-        except Exception:
-            device_info = sd.query_devices(kind="input")
-            default_rate = int(round(float(device_info.get("default_samplerate", 48000))))
-            blocksize = max(256, int(round(default_rate * BLOCK_DURATION_MS / 1000.0)))
-            stream = sd.InputStream(
-                samplerate=default_rate,
-                channels=1,
-                dtype="int16",
-                blocksize=blocksize,
-                callback=_callback,
-            )
-            self._capture_rate = default_rate
-            self.on_status(f"CoreAudio refused 16 kHz; capturing at {default_rate} Hz and resampling to 16 kHz")
-            return stream
-
-    def start(self, *, start_paused: bool = False) -> None:
-        """Open mic stream and start the single background asyncio STT thread."""
-        if self._thread and self._thread.is_alive():
-            return
+    def reset(self, *, start_paused: bool = False) -> None:
+        """Reset stop/pause state before starting a run loop."""
         self._stop_event.clear()
+        self.drain_audio_queue()
         if start_paused:
             self._paused_event.set()
         else:
             self._paused_event.clear()
 
-        self._stream = self._open_mic_stream()
-        self._stream.start()
-        self._thread = threading.Thread(target=self._run_asyncio_thread, name="sarvam-stt", daemon=True)
-        self._thread.start()
-
-    def stop(self) -> None:
-        """Stop streaming and close the microphone stream."""
+    def request_stop(self) -> None:
+        """Signal the streaming loop to end cleanly."""
         self._stop_event.set()
-        if self._stream is not None:
-            try:
-                self._stream.stop()
-                self._stream.close()
-            except Exception:
-                pass
-            self._stream = None
-        if self._thread is not None and self._thread.is_alive():
-            self._thread.join(timeout=3.0)
 
-    def _run_asyncio_thread(self) -> None:
-        asyncio.run(self._run_loop())
+    async def run(self) -> None:
+        """Connect to Sarvam STT WebSocket and stream until stopped or fatal error."""
+        if not self.api_key:
+            self.on_error("SARVAM_API_KEY not set", True)
+            self._stop_event.set()
+            return
 
-    async def _run_loop(self) -> None:
         backoff_s = 1
         client = AsyncSarvamAI(api_subscription_key=self.api_key)
         encoded_keyterms = format_keyterms(self.keyterms)
 
         while not self._stop_event.is_set():
-            connect_kwargs: dict[str, object] = {
+            connect_kwargs: dict[str, Any] = {
                 "language_code": self.language_code,
                 "model": "saaras:v4",
                 "mode": self.mode,
@@ -261,7 +197,7 @@ class SarvamSTTClient:
         last_ping = time.monotonic()
         while not self._stop_event.is_set():
             if self._paused_event.is_set():
-                self._drain_audio_queue()
+                self.drain_audio_queue()
                 now = time.monotonic()
                 if now - last_ping >= PING_INTERVAL_S:
                     await ws.send_realtime_ping(RealtimePing())
@@ -272,6 +208,10 @@ class SarvamSTTClient:
             try:
                 pcm_bytes = self._audio_queue.get_nowait()
             except queue.Empty:
+                now = time.monotonic()
+                if now - last_ping >= PING_INTERVAL_S:
+                    await ws.send_realtime_ping(RealtimePing())
+                    last_ping = now
                 await asyncio.sleep(0.02)
                 continue
 
@@ -314,3 +254,128 @@ class SarvamSTTClient:
             elif event == "pong":
                 self.on_status("Keepalive pong received")
 
+
+class SarvamSTTClient:
+    """Mac microphone wrapper around SarvamStream using sounddevice on a background thread."""
+
+    def __init__(
+        self,
+        api_key: str,
+        language_code: str = "hi-IN",
+        mode: str = "translit",
+        silence_duration_ms: int = 1200,
+        keyterms: list[str] | None = None,
+        on_partial: Callable[[str], None] | None = None,
+        on_final: Callable[[str], None] | None = None,
+        on_status: Callable[[str], None] | None = None,
+        on_error: Callable[[str, bool], None] | None = None,
+    ) -> None:
+        self._stream_client = SarvamStream(
+            api_key=api_key,
+            language_code=language_code,
+            mode=mode,
+            silence_duration_ms=silence_duration_ms,
+            keyterms=keyterms,
+            on_partial=on_partial,
+            on_final=on_final,
+            on_status=on_status,
+            on_error=on_error,
+        )
+        self.on_status = self._stream_client.on_status
+        self._mute_lock = threading.Lock()
+        self._mute_until_ts = 0.0
+        self._stream: "sd.InputStream | None" = None
+        self._capture_rate: int = TARGET_SAMPLE_RATE
+        self._thread: threading.Thread | None = None
+
+    @property
+    def is_paused(self) -> bool:
+        return self._stream_client.is_paused
+
+    def set_paused(self, paused: bool) -> None:
+        self._stream_client.set_paused(paused)
+
+    def toggle_paused(self) -> bool:
+        new_state = not self.is_paused
+        self.set_paused(new_state)
+        return new_state
+
+    def mute_for(self, duration_seconds: float) -> None:
+        """Replace mic frames with silence for duration_seconds (feedback-loop guard)."""
+        deadline = time.monotonic() + max(0.0, duration_seconds)
+        with self._mute_lock:
+            if deadline > self._mute_until_ts:
+                self._mute_until_ts = deadline
+
+    def _is_muted(self) -> bool:
+        with self._mute_lock:
+            return time.monotonic() < self._mute_until_ts
+
+    def _open_mic_stream(self) -> "sd.InputStream":
+        import numpy as np
+        import sounddevice as sd
+
+        def _callback(indata: "np.ndarray", _frames: int, _time_info: object, status: "sd.CallbackFlags") -> None:
+            if status:
+                self.on_status(f"Audio warning: {status}")
+            if self._stream_client._stop_event.is_set() or self._stream_client.is_paused:
+                return
+            mono = indata[:, 0] if indata.ndim > 1 else indata
+            if self._capture_rate != TARGET_SAMPLE_RATE:
+                mono = resample_int16(mono, self._capture_rate, TARGET_SAMPLE_RATE)
+            if self._is_muted():
+                pcm_bytes = b"\x00" * (len(mono) * 2)
+            else:
+                pcm_bytes = mono.astype(np.int16, copy=False).tobytes()
+            self._stream_client.push_audio(pcm_bytes)
+
+        try:
+            stream = sd.InputStream(
+                samplerate=TARGET_SAMPLE_RATE,
+                channels=1,
+                dtype="int16",
+                blocksize=TARGET_BLOCK_SAMPLES,
+                callback=_callback,
+            )
+            self._capture_rate = TARGET_SAMPLE_RATE
+            return stream
+        except Exception:
+            device_info = sd.query_devices(kind="input")
+            default_rate = int(round(float(device_info.get("default_samplerate", 48000))))
+            blocksize = max(256, int(round(default_rate * BLOCK_DURATION_MS / 1000.0)))
+            stream = sd.InputStream(
+                samplerate=default_rate,
+                channels=1,
+                dtype="int16",
+                blocksize=blocksize,
+                callback=_callback,
+            )
+            self._capture_rate = default_rate
+            self.on_status(f"CoreAudio refused 16 kHz; capturing at {default_rate} Hz and resampling to 16 kHz")
+            return stream
+
+    def start(self, *, start_paused: bool = False) -> None:
+        """Open mic stream and start the single background asyncio STT thread."""
+        if self._thread and self._thread.is_alive():
+            return
+        self._stream_client.reset(start_paused=start_paused)
+        self._stream = self._open_mic_stream()
+        self._stream.start()
+        self._thread = threading.Thread(target=self._run_asyncio_thread, name="sarvam-stt", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        """Stop streaming and close the microphone stream."""
+        self._stream_client.request_stop()
+        if self._stream is not None:
+            try:
+                self._stream.stop()
+                self._stream.close()
+            except Exception:
+                pass
+            self._stream = None
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=3.0)
+
+    def _run_asyncio_thread(self) -> None:
+        asyncio.run(self._stream_client.run())

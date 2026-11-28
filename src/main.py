@@ -16,7 +16,7 @@ if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
 from brain_gemini import ActionType, Entry, GeminiResolver  # noqa: E402
-from bridge_os import OSBridge  # noqa: E402
+from bridge_mac import OSBridge  # noqa: E402
 from config import ConfigError, load_config  # noqa: E402
 from permissions import check_permissions  # noqa: E402
 from session_log import SessionLogger  # noqa: E402
